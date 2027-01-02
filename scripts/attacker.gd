@@ -97,6 +97,8 @@ func build_opening_defense() -> void:
 
 
 func deploy(kind: String, segment_name: String) -> bool:
+	if game.online.is_mirror():
+		return game.online.send_spawn(kind, segment_name)
 	if game.state not in ["ready", "playing"] or cooldown > 0.0:
 		return false
 	if not _spawn(kind, segment_name):
@@ -122,6 +124,9 @@ func _spawn(kind: String, segment_name: String) -> bool:
 
 func start_battle() -> void:
 	if game.state != "ready":
+		return
+	if game.online_match:
+		game.online.toggle_ready()
 		return
 	game.state = "playing"
 	on_event("start")
@@ -159,7 +164,10 @@ func update(dt: float) -> void:
 	cooldown = maxf(0.0, cooldown - dt)
 	_update_strategy(dt)
 	_update_abilities(dt)
-	_update_ai(dt)
+	_update_income(dt)
+	# Online, the defender is the other player.
+	if not game.online_match:
+		_update_ai(dt)
 
 
 func _update_strategy(dt: float) -> void:
@@ -215,16 +223,16 @@ func _update_abilities(dt: float) -> void:
 				enemy.ability = PARASITE_REST
 				_burst(prey.pos + Vector3.UP * 0.7, Color(0.45, 1.0, 0.3))
 				game.remove_tower(prey)
-				game._show_hint("A parasite destroyed a phagocyte!")
+				_announce("A parasite destroyed a phagocyte!")
 		else:
 			var weapon := _nearest_tower(enemy.node.position, ["Laser", "Freeze"], FUNGI_REACH)
 			if not weapon.is_empty():
 				enemy.ability = FUNGI_REST
 				weapon.stun = randf_range(STUN_MIN, STUN_MAX)
 				_burst(weapon.pos + Vector3.UP * 0.9, Color(1.0, 0.82, 0.25))
-				game._show_hint("Fungal spores jammed a weapon!")
+				_announce("Fungal spores jammed a weapon!")
 				# Waves in defender mode use these abilities too, but never the attacker's rules.
-				if game.role == "attacker":
+				if game.attack_rules():
 					on_event("jam")
 
 
@@ -241,20 +249,31 @@ func _nearest_tower(from: Vector3, kinds: Array, reach: float) -> Dictionary:
 	return best
 
 
+func _announce(text: String) -> void:
+	game._show_hint(text)
+	if game.online.is_host():
+		game.online.fx.append(["msg", text])
+
+
 func _burst(pos: Vector3, color: Color) -> void:
+	if game.online.is_host():
+		game.online.fx.append(["burst", pos.x, pos.y, pos.z, color.to_html()])
 	for i in range(10):
 		var spore: MeshInstance3D = game._sphere(game.world, 0.07, pos, game._material(color, 1.5))
 		var direction := Vector3(randf_range(-1, 1), randf_range(0.0, 1.0), randf_range(-1, 1)).normalized()
 		game.effects.append({"node": spore, "life": 0.3, "floating": false, "velocity": direction * randf_range(1.0, 3.0)})
 
 
-func _update_ai(dt: float) -> void:
+func _update_income(dt: float) -> void:
 	# Income only flows while invaders are on the field, so waiting never strengthens the defense.
 	if not game.enemies.is_empty():
 		ai_income += AI_INCOME * dt
 		var whole := int(ai_income)
 		game.credits = mini(game.credits + whole, game.credit_cap())
 		ai_income -= whole
+
+
+func _update_ai(dt: float) -> void:
 	ai_clock -= dt
 	if ai_clock > 0.0 or game.towers.size() >= AI_MAX_TOWERS:
 		return
@@ -358,7 +377,7 @@ func make_hud() -> void:
 
 
 func toggle_planner() -> void:
-	if game.state == "ready":
+	if game.state == "ready" and not (game.online_match and game.online.locked()):
 		planner_open = not planner_open
 
 

@@ -40,6 +40,7 @@ const ENEMY_MODELS := {
 	"Fungi": preload("res://art/blender_models/fungi.glb")
 }
 const ATTACKER := preload("res://scripts/attacker.gd")
+const ONLINE := preload("res://scripts/online.gd")
 const DIGEST_TIME := 3.0
 const FUNGI_DIGEST_TIME := 5.0
 const FUNGI_BITES := 3
@@ -47,6 +48,7 @@ const PARASITE_HITS := {"Laser": 6, "Freeze": 12}
 const DEFENDER_MAX_CREDITS := 800
 const DEFENDER_START_CREDITS := 400
 const AI_MAX_CREDITS := 500
+const ONLINE_DEFENDER_START_CREDITS := 500
 const KILL_REWARDS := {"Virus": 2, "Bacteria": 3, "Shield": 4, "Parasite": 7, "Fungi": 8}
 # Per wave: ordinary germs, then lone parasites, lone fungi and fungus + parasite pairs.
 const WAVE_SWARMS := [
@@ -111,6 +113,10 @@ var sounds: Dictionary = {}
 var sound_rng := RandomNumberGenerator.new()
 var role := "defender"
 var attacker: ATTACKER
+var online: ONLINE
+## True while in a room. The role is then the local player's side against a human opponent.
+var online_match := false
+var pause_button: Button
 var menu: Control
 var menu_button: Button
 var title_label: Label
@@ -124,10 +130,21 @@ func _ready() -> void:
 	attacker = ATTACKER.new()
 	attacker.game = self
 	add_child(attacker)
+	online = ONLINE.new()
+	online.game = self
+	add_child(online)
 	_make_path()
 	_make_world()
+	if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+		_make_color_match()
 	_make_hud()
 	show_menu()
+	online.open_link.call_deferred()
+
+
+## Attacker-versus-defender rules (escapes and credits) instead of defender waves.
+func attack_rules() -> bool:
+	return online_match or role == "attacker"
 
 
 func show_menu() -> void:
@@ -710,6 +727,20 @@ func _style_button(button: Button) -> void:
 	button.add_theme_color_override("font_color", Color(0.96, 0.98, 1.0))
 
 
+func _make_color_match() -> void:
+	# Below the HUD layer, so only the 3D stage is adjusted.
+	var layer := CanvasLayer.new()
+	layer.layer = -1
+	add_child(layer)
+	var filter := ColorRect.new()
+	filter.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	filter.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var material := ShaderMaterial.new()
+	material.shader = preload("res://art/materials/web_color_match.gdshader")
+	filter.material = material
+	layer.add_child(filter)
+
+
 func _make_hud() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
@@ -726,12 +757,12 @@ func _make_hud() -> void:
 	title_label = _ui_label(hud, Vector2(540, 25), Vector2(282, 36), 21)
 	title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	pulse_label = _ui_label(hud, Vector2(857, 26), Vector2(225, 36), 18)
-	var pause_button := Button.new()
+	pause_button = Button.new()
 	pause_button.position = Vector2(1100, 21)
 	pause_button.size = Vector2(150, 43)
 	pause_button.text = "Pause  [Esc]"
 	_style_button(pause_button)
-	pause_button.pressed.connect(_toggle_pause)
+	pause_button.pressed.connect(_pause_pressed)
 	hud.add_child(pause_button)
 	hint_panel = _ui_panel(Vector2(280, 80), Vector2(720, 36))
 	hint_label = _ui_label(hud, Vector2(280, 80), Vector2(720, 32), 17)
@@ -791,10 +822,11 @@ func _make_hud() -> void:
 	menu_button.size = Vector2(260, 52)
 	menu_button.text = "MAIN MENU"
 	_style_button(menu_button)
-	menu_button.pressed.connect(show_menu)
+	menu_button.pressed.connect(_menu_pressed)
 	overlay.add_child(menu_button)
 	overlay.hide()
 	_make_menu()
+	online.make_ui()
 
 
 func _make_menu() -> void:
@@ -837,12 +869,33 @@ func _select_tower(kind: String) -> void:
 
 
 func _start_game() -> void:
-	if state == "ready":
-		state = "playing"
-		start_wave()
+	if state != "ready":
+		return
+	if online_match:
+		online.toggle_ready()
+		return
+	state = "playing"
+	start_wave()
+
+
+func _pause_pressed() -> void:
+	if online_match:
+		online.leave()
+	else:
+		_toggle_pause()
+
+
+func _menu_pressed() -> void:
+	if online_match:
+		online.leave()
+	else:
+		show_menu()
 
 
 func _toggle_pause() -> void:
+	# One player cannot pause an online battle for the other.
+	if online_match:
+		return
 	if state == "playing":
 		state = "paused"
 	elif state == "paused":
@@ -853,7 +906,9 @@ func _toggle_pause() -> void:
 
 
 func _overlay_action() -> void:
-	if state == "paused":
+	if online_match:
+		online.request_rematch()
+	elif state == "paused":
 		_toggle_pause()
 	elif state in ["victory", "defeat"]:
 		restart_game()
@@ -871,11 +926,22 @@ func _refresh_hud() -> void:
 		status_label.text = "HP %d   ENERGY %d/%d" % [hp, credits, DEFENDER_MAX_CREDITS]
 		wave_label.text = "WAVE  %d / %d" % [wave, MAX_WAVES]
 		title_label.text = "DEFEND THE VESSEL"
+		if online_match:
+			status_label.text = "ENERGY %d/%d" % [credits, DEFENDER_MAX_CREDITS]
+			wave_label.text = "ESCAPES  %d / %d" % [attacker.escapes, attacker.ESCAPES_TO_WIN]
 	pulse_label.text = "MUSCLE PULSE  %ds" % int(ceil(pulse_clock))
 	hint_label.text = hint if hint_time > 0 else ""
 	hint_panel.visible = hint_time > 0 and state != "menu"
+	# The room status bar takes the hint's usual place.
+	hint_panel.position.y = 134 if online_match else 80
+	hint_label.position.y = hint_panel.position.y
+	if online_match and attacker.planner.visible:
+		hint_panel.visible = false
 	hint_label.visible = hint_panel.visible
-	start_button.visible = state == "ready" and not attacking
+	pause_button.text = "LEAVE ROOM" if online_match else "Pause  [Esc]"
+	start_button.visible = state == "ready" and not attacking and not online_match
+	menu_button.text = "LEAVE ROOM" if online_match else "MAIN MENU"
+	overlay_button.disabled = false
 	for kind in cards:
 		cards[kind].visible = not attacking
 		cards[kind].modulate = Color(0.5, 1.0, 1.0) if kind == selected else Color.WHITE
@@ -888,6 +954,7 @@ func _refresh_hud() -> void:
 			titles = {"paused": "PAUSED", "victory": "BREAKTHROUGH! ATTACKER WINS", "defeat": "THE DEFENSE HELD"}
 		overlay_title.text = titles[state]
 		overlay_button.text = "RESUME" if state == "paused" else "PLAY AGAIN"
+	online.refresh_hud()
 
 
 func _show_hint(text: String) -> void:
@@ -916,17 +983,14 @@ func _unhandled_input(event: InputEvent) -> void:
 				if moving_from >= 0:
 					moving_from = -1
 					_show_hint("Move cancelled.")
-				elif state == "ready":
+				elif state == "ready" and not online_match:
 					show_menu()
 				else:
 					_toggle_pause()
 	if state not in ["ready", "playing"]:
 		return
+	# Touch taps arrive here too, as emulated mouse clicks.
 	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
-		var index := pick_cell(event.position)
-		if index >= 0:
-			_handle_cell_click(index)
-	elif event is InputEventScreenTouch and event.pressed:
 		var index := pick_cell(event.position)
 		if index >= 0:
 			_handle_cell_click(index)
@@ -944,11 +1008,11 @@ func _attacker_input(event: InputEvent) -> void:
 		elif event.keycode == KEY_ESCAPE:
 			if state == "ready" and attacker.planner_open:
 				attacker.planner_open = false
-			elif state == "ready":
+			elif state == "ready" and not online_match:
 				show_menu()
 			else:
 				_toggle_pause()
-	elif state in ["ready", "playing"] and (event is InputEventScreenTouch or (event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT)) and event.pressed:
+	elif state in ["ready", "playing"] and event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
 		var segment_name := pick_muscle(event.position)
 		if segment_name != "":
 			attacker.deploy(attacker.selected, segment_name)
@@ -978,6 +1042,9 @@ func pick_cell(screen_pos: Vector2) -> int:
 
 
 func _handle_cell_click(index: int) -> void:
+	if online_match and online.locked():
+		_show_hint("Your setup is locked. Cancel READY to change it.")
+		return
 	if cells[index].used:
 		moving_from = -1 if moving_from == index else index
 		_show_hint("Move cancelled." if moving_from < 0 else "Choose an empty pad to move this defender. Esc cancels.")
@@ -1000,7 +1067,7 @@ func _handle_cell_click(index: int) -> void:
 
 
 func place_tower(index: int) -> void:
-	if state not in ["ready", "playing"] or index < 0 or index >= cells.size():
+	if state not in ["ready", "playing"] or index < 0 or index >= cells.size() or (online_match and online.locked()):
 		return
 	if cells[index].used:
 		_show_hint("That pad is occupied.")
@@ -1011,7 +1078,9 @@ func place_tower(index: int) -> void:
 	credits -= COST[selected]
 	build_tower(selected, index)
 	_show_hint(selected + " deployed!")
-	_start_game()
+	# Online, a battle starts only when both players are ready.
+	if not online_match:
+		_start_game()
 	_refresh_hud()
 
 
@@ -1072,21 +1141,26 @@ func remove_tower(tower: Dictionary) -> void:
 
 
 func _process(dt: float) -> void:
-	if state == "playing":
-		if role == "defender":
-			update_wave(dt)
-		update_pulse(dt)
-		update_enemies(dt)
-		if state == "playing":
-			if role == "attacker":
-				attacker.update(dt)
-			else:
-				attacker._update_abilities(dt)
-			update_towers(dt)
-			update_shots(dt)
-		if role == "attacker":
-			attacker.check_defeat()
+	if state == "playing" and online.is_mirror():
+		online.mirror_update(dt)
 		_update_effects(dt)
+	elif state == "playing":
+		# A hidden browser window resumes with one huge step.
+		var step := minf(dt, 0.1) if online_match else dt
+		if not attack_rules():
+			update_wave(step)
+		update_pulse(step)
+		update_enemies(step)
+		if state == "playing":
+			if attack_rules():
+				attacker.update(step)
+			else:
+				attacker._update_abilities(step)
+			update_towers(step)
+			update_shots(step)
+		if attack_rules():
+			attacker.check_defeat()
+		_update_effects(step)
 	if state != "paused":
 		elapsed += dt
 		hint_time = maxf(0.0, hint_time - dt)
@@ -1310,7 +1384,7 @@ func update_pulse(dt: float) -> void:
 		pulse_flash = 1.0
 		pulse_resistance = 1.8
 		_show_hint("Muscle contraction pushes back and slows invaders!")
-		if role == "attacker":
+		if attack_rules():
 			attacker.on_event("pulse")
 		for enemy in enemies:
 			enemy.distance = maxf(0.0, enemy.distance - curve.get_baked_length() * 0.015)
@@ -1332,7 +1406,7 @@ func update_enemies(dt: float) -> void:
 		if _enemy_escaped(enemy):
 			enemy.node.queue_free()
 			enemies.remove_at(i)
-			if role == "attacker":
+			if attack_rules():
 				attacker.on_escape()
 			else:
 				hp = maxi(0, hp - (12 if enemy.kind in ["Shield", "Parasite", "Fungi"] else 8))
@@ -1453,6 +1527,8 @@ func _update_engulf(tower: Dictionary, dt: float) -> void:
 
 func _fire(tower: Dictionary, enemy: Dictionary) -> void:
 	_play_sound(tower.kind)
+	if online.is_host():
+		online.fx.append(["fire", tower.cell_index, enemy.id])
 	var projectile := _sphere(world, 0.12, tower.pos + Vector3.UP * 0.7, _material(COLORS[tower.kind], 1.7))
 	var origin: Vector3 = tower.pos + Vector3.UP * 0.7
 	var direction: Vector3 = enemy.node.position - origin
@@ -1505,9 +1581,12 @@ func _hit_enemy(index: int, shot: Dictionary) -> void:
 		amount = enemy.max / FUNGI_BITES if enemy.kind == "Fungi" else enemy.hp
 	elif enemy.kind == "Parasite":
 		amount = enemy.max / PARASITE_HITS[shot.kind]
-	enemy.hp -= amount
+	# The attacker's online copy only shows the hit; the defender's game decides damage.
+	var mirror := online.is_mirror()
+	if not mirror:
+		enemy.hp -= amount
 	enemy.flash = 0.18
-	if shot.kind == "Laser" and shot.get("tower", {}).has("hits"):
+	if shot.kind == "Laser" and shot.get("tower", {}).has("hits") and not mirror:
 		shot.tower.hits += 1
 		if shot.tower.hits >= LASER_HEAT_HITS:
 			shot.tower.hits = 0
@@ -1530,6 +1609,8 @@ func _hit_enemy(index: int, shot: Dictionary) -> void:
 	damage.position = enemy.node.position + Vector3.UP * 0.65
 	world.add_child(damage)
 	effects.append({"node": damage, "life": 0.65, "floating": true})
+	if mirror:
+		return
 	if enemy.hp <= 0.001:
 		credits = mini(credits + enemy.reward, credit_cap())
 		kills += 1
@@ -1541,7 +1622,7 @@ func _hit_enemy(index: int, shot: Dictionary) -> void:
 
 ## The AI defender keeps a lower limit than a human defender.
 func credit_cap() -> int:
-	return AI_MAX_CREDITS if role == "attacker" else DEFENDER_MAX_CREDITS
+	return AI_MAX_CREDITS if role == "attacker" and not online_match else DEFENDER_MAX_CREDITS
 
 
 func _update_effects(dt: float) -> void:
@@ -1573,7 +1654,7 @@ func restart_game() -> void:
 	for cell in cells:
 		cell.used = false
 		cell.plus.visible = true
-	credits = DEFENDER_START_CREDITS
+	credits = ONLINE_DEFENDER_START_CREDITS if online_match else DEFENDER_START_CREDITS
 	wave_plan.clear()
 	hp = 100
 	wave = 0
@@ -1597,7 +1678,13 @@ func restart_game() -> void:
 	attacker.reset()
 	if role == "attacker":
 		credits = 0
-		attacker.build_opening_defense()
-		_show_hint("Plan auto-spawn rules, then click START. Break through 3 times!")
+		if online_match:
+			_show_hint("Plan auto-spawn rules, then press READY. Break through 3 times!")
+		else:
+			attacker.build_opening_defense()
+			_show_hint("Plan auto-spawn rules, then click START. Break through 3 times!")
+		hint_time = 7.0
+	elif online_match:
+		_show_hint("Place your defenders, then press READY. Stop 3 breakthroughs!")
 		hint_time = 7.0
 	_refresh_hud()

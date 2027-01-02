@@ -24,6 +24,24 @@ Each defender has its own attack sound: a laser zap, phagocyte chewing, and a sn
 
 ## Run and play
 
+### In a web browser
+
+Players only need a link, not Godot. To build and publish (requires Docker, plus the Godot 4.7.2 web export templates, installed from **Editor → Manage Export Templates**):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy\publish.ps1
+```
+
+This exports to `build/web` and serves it from an nginx container named `immune-defense-web`, which restarts with Docker.
+
+- On the same PC, open `http://localhost:8060`.
+- From other devices on your network, open `https://<your-PC-IP>:8443` and accept the self-signed certificate warning. Browsers require HTTPS there; plain HTTP will not start the game. Windows Firewall must allow the connection, and you should run the script again if your IP changes.
+- A public internet link additionally needs a host or tunnel with a trusted certificate.
+
+Re-run the script after changing the game. Browsers use Godot's Compatibility renderer, so a color correction keeps the stage close to the desktop look; glow and ambient occlusion may differ.
+
+### In Godot
+
 Import `project.godot` in Godot 4.7, wait for the `.glb` files to import, and press F5. The desktop project uses Forward+ for glow and ambient occlusion; Godot may fall back to Compatibility on unsupported hardware, with a different appearance.
 
 The start page offers two roles: **Defender** (click or **D**) or **Attacker** (click or **A**). After victory or defeat, choose **Play Again** to keep the role or **Main Menu** to change it. **Esc** returns to the menu before the battle starts.
@@ -80,6 +98,21 @@ Every auto-spawned invader is paid for from your credits. A row stops when you c
 
 Each escape adds a 1000 credit bonus, and three escapes win. You lose when no invaders are on the field and you cannot afford a Virus (60). The AI earns energy from kills, and over time while invaders are on the field, under the same 500 limit. It starts with seven defenders, builds more, and favors lasers against parasites and phagocytes against fungi. Combining rules and invader types works much better than repeating one expensive type.
 
+## Online matches
+
+Online 1v1 (attacker against defender) is available when the game is opened through the [Stiray](../Immune-Platform/README.md) platform, at `/games/immune-defense/` on the platform's address. The direct `:8060` link stays solo.
+
+Create a room under either role, or join a listed room. Both players set up and press **READY**; a 6 second countdown then starts the battle. Both can keep adding units and towers with the credits they have. There is no AI defender and no pause: the defender starts with 500 energy (cap 800), and the attacker keeps the 3000 credits, +1000 per escape and three-escape win rule. A rematch returns to setup once both accept.
+
+The defender's game simulates the battle and streams it to the attacker, so keep its tab visible. Rooms are managed by the platform; see its README for limits.
+
 ## Automated check
 
 After importing the project, run `godot --headless --path . --script res://tests/game_test.gd` using your Godot 4.7 executable. The checks include role selection, attacker rules, every pad's selection, relocation, all routes and exits, engulfing and turret combat, pulse behavior, and three randomized ten-wave playthroughs.
+
+`tests/online_test.gd` plays a full online match between two game instances (join, ready, countdown, battle, result, rematch, leave). It needs a running Stiray server and creates a Nakama guest. On Windows use `127.0.0.1` rather than `localhost`:
+
+```powershell
+$env:STIRAY_URL = 'http://127.0.0.1:8090'
+godot --headless --path . --script res://tests/online_test.gd
+```

@@ -1,0 +1,15 @@
+name: immune-defense
+
+services:
+  web:
+    build:
+      context: .
+      args:
+        LAN_HOST: ${LAN_HOST:-localhost}
+    container_name: immune-defense-web
+    ports:
+      - "8060:80"
+      - "8443:443"
+    volumes:
+      - ../build/web:/usr/share/nginx/html:ro
+    restart: unless-stopped
